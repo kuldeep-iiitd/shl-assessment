@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import catalog, llm  # noqa: E402
 from app.engines import get_engine  # noqa: E402
-from app.schemas import Message  # noqa: E402
+from app.core import Message  # noqa: E402
 
 
 def parse_case(path: Path):
@@ -78,7 +78,7 @@ def main() -> None:
         for i, u in enumerate(users, 1):
             msgs.append(Message(role="user", content=u))
             t = time.time()
-            r = eng.respond(msgs)
+            r = eng(msgs)
             latencies.append(time.time() - t)
             msgs.append(Message(role="assistant", content=r.reply))
             ids = [catalog.by_url()[x.url.rstrip("/")]["entity_id"] for x in r.recommendations]

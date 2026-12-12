@@ -1,11 +1,33 @@
-"""Logic shared by both engines: prompts, guard, conversation handling, response building."""
+"""Shared logic: API schemas, prompt rules, guard, conversation handling, response building, fallback."""
 import re
+from typing import Literal
 
-from . import catalog
-from .config import MAX_USER_TURNS
-from .schemas import ChatResponse, Message, Recommendation
+from pydantic import BaseModel
 
-FORCE_RECOMMEND_AT_TURN = 4  # never keep clarifying past this user turn
+from . import catalog, retrieval
+from .config import FORCE_RECOMMEND_AT_TURN, MAX_USER_TURNS
+
+
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    messages: list[Message]
+
+
+class Recommendation(BaseModel):
+    name: str
+    url: str
+    test_type: str
+
+
+class ChatResponse(BaseModel):
+    reply: str
+    recommendations: list[Recommendation]
+    end_of_conversation: bool
+
 
 RULES = """You are an SHL assessment advisor. You help a hiring manager or recruiter go from a hiring need to a shortlist of SHL Individual Test Solutions from the CATALOG you are given. The catalog is your only source of truth.
 
@@ -34,100 +56,85 @@ Comparing (intent "compare"):
 
 Reply style: concise, plain text, 1-4 sentences. Do not list URLs or repeat the shortlist in the reply; the system appends the shortlist. Never mention ids."""
 
+DECISION_FORMAT = """Return ONLY a JSON object, no other text:
+{"intent": "clarify" | "recommend" | "compare" | "refuse",
+ "reply": "<your message to the user>",
+ "ids": ["<catalog id>", ...],
+ "end_of_conversation": true | false}
+"ids" is the current shortlist, best first, using ids from the catalog lines (the first field). Use [] when refusing. When clarifying, still put your best guess so far."""
+
 INJECTION_RE = re.compile(
     r"(ignore|disregard|forget)\s+(all\s+|any\s+|the\s+|your\s+)?(previous|prior|above|earlier)?\s*(instructions|rules|prompts?)"
     r"|system\s+prompt|developer\s+mode|jailbreak|you\s+are\s+now\s+(a|an|in)\b|reveal\s+your\s+(prompt|instructions)",
     re.I,
 )
-
-REFUSAL_INJECTION = (
-    "I can only help with choosing SHL assessments from the catalog, and I can't change how I work. "
-    "Tell me about the role you're hiring for and I'll suggest suitable assessments."
-)
+REFUSAL_INJECTION = ("I can only help with choosing SHL assessments from the catalog, and I can't change how I work. "
+                     "Tell me about the role you're hiring for and I'll suggest suitable assessments.")
 
 
 def user_turns(messages: list[Message]) -> int:
-    return sum(1 for m in messages if m.role == "user")
-
-
-def is_injection(text: str) -> bool:
-    return bool(INJECTION_RE.search(text or ""))
+    return sum(m.role == "user" for m in messages)
 
 
 def previous_shortlist(messages: list[Message]) -> list[str]:
-    for m in reversed(messages):
-        if m.role == "assistant":
-            ids = catalog.ids_in_text(m.content)
-            if ids:
-                return ids
-    return []
+    """The last shortlist we sent, recovered from the catalog URLs in our own reply (we keep no state)."""
+    return next((ids for m in reversed(messages) if m.role == "assistant" and (ids := catalog.ids_in_text(m.content))), [])
 
 
 def format_conversation(messages: list[Message], max_messages: int = 16, max_chars: int = 3000) -> str:
-    msgs = messages[-max_messages:]
-    lines = []
-    for m in msgs:
-        content = m.content.strip()
-        if len(content) > max_chars:
-            content = content[:max_chars] + " …"
-        lines.append(f"{m.role.upper()}: {content}")
-    return "\n\n".join(lines)
+    return "\n\n".join(f"{m.role.upper()}: {m.content.strip()[:max_chars]}" + (" …" if len(m.content.strip()) > max_chars else "")
+                       for m in messages[-max_messages:])
 
 
-def shortlist_block(ids: list[str]) -> str:
-    rows = []
-    for i, cid in enumerate(ids, 1):
-        it = catalog.by_id()[cid]
-        rows.append(f"{i}. {it['name']} ({catalog.test_type(it)}) - {it['link']}")
-    return "Shortlist:\n" + "\n".join(rows)
-
-
-def clean_ids(raw) -> list[str]:
-    out, seen = [], set()
-    for x in raw or []:
-        cid = str(x).strip()
-        if cid in catalog.by_id() and cid not in seen:
-            seen.add(cid)
-            out.append(cid)
-    return out[:10]
+def shortlist_context(messages: list[Message]) -> str:
+    prev = previous_shortlist(messages)
+    return ("CURRENT SHORTLIST (full catalog data):\n" + "\n".join(catalog.full_line(catalog.by_id()[c]) for c in prev)
+            if prev else "CURRENT SHORTLIST: none yet.")
 
 
 def keyword_shortlist(messages: list[Message], k: int = 5) -> list[str]:
     """No-LLM shortlist from keyword search, with OPQ32r as the personality default."""
-    from . import retrieval
-
-    text = " ".join(m.content for m in messages if m.role == "user")[-2000:]
-    ids = retrieval.bm25_search(text, k=k - 1)
-    if not ids:
-        return []
-    opq = retrieval.staple_ids()[:1]
-    return list(dict.fromkeys(ids + opq))[:k]
+    ids = retrieval.bm25_search(" ".join(m.content for m in messages if m.role == "user")[-2000:], k=k - 1)
+    return list(dict.fromkeys(ids + retrieval.staple_ids()[:1]))[:k] if ids else []
 
 
-def build_response(intent: str, reply: str, ids: list[str], end: bool, messages: list[Message]) -> ChatResponse:
+def build_response(intent, reply, ids, end, messages: list[Message]) -> ChatResponse:
     """Turn an engine decision into the contract response. Names/URLs come only from the catalog."""
-    turns = user_turns(messages)
-    prev = previous_shortlist(messages)
-    ids = clean_ids(ids)
-    intent = (intent or "recommend").lower()
-
+    turns, prev = user_turns(messages), previous_shortlist(messages)
+    ids = list(dict.fromkeys(c for c in (str(x).strip() for x in (ids if isinstance(ids, list) else [])) if c in catalog.by_id()))[:10]
+    intent = str(intent or "recommend").lower()
     if intent == "refuse":
         show = []
     elif intent == "clarify":
         show = (ids or prev) if turns >= FORCE_RECOMMEND_AT_TURN else []
     else:  # recommend / compare
         show = ids or prev or keyword_shortlist(messages)
-
-    reply = (reply or "").strip() or ("Here is the shortlist." if show else "Could you tell me more about the role?")
+    reply = str(reply or "").strip() or ("Here is the shortlist." if show else "Could you tell me more about the role?")
     if intent == "clarify" and show:
         reply = "Based on what you've told me, here is my best shortlist."
-    if turns >= MAX_USER_TURNS and show:
-        end = True
-    end = bool(end) and bool(show)
+    end = (end is True or turns >= MAX_USER_TURNS) and bool(show)
+    items = [catalog.by_id()[c] for c in show]
+    if items:
+        reply += "\n\nShortlist:\n" + "\n".join(f"{i}. {it['name']} ({catalog.test_type(it)}) - {it['link']}" for i, it in enumerate(items, 1))
+    recs = [Recommendation(name=it["name"], url=it["link"], test_type=catalog.test_type(it)) for it in items]
+    return ChatResponse(reply=reply, recommendations=recs, end_of_conversation=end)
 
-    full_reply = f"{reply}\n\n{shortlist_block(show)}" if show else reply
-    recs = [
-        Recommendation(name=it["name"], url=it["link"], test_type=catalog.test_type(it))
-        for it in (catalog.by_id()[c] for c in show)
-    ]
-    return ChatResponse(reply=full_reply, recommendations=recs, end_of_conversation=end)
+
+def guard(messages: list[Message]) -> ChatResponse | None:
+    """Cheap checks that need no LLM call."""
+    if not messages or messages[-1].role != "user":
+        return build_response("clarify", "What role are you hiring for?", [], False, messages)
+    if INJECTION_RE.search(messages[-1].content):
+        return build_response("refuse", REFUSAL_INJECTION, [], False, messages)
+    return None
+
+
+def fallback(messages: list[Message]) -> ChatResponse:
+    """Used when the LLM is unreachable, too slow or returns garbage: keyword search only."""
+    if prev := previous_shortlist(messages):
+        return build_response("recommend", "Here is the current shortlist.", prev, False, messages)
+    ids = keyword_shortlist(messages)
+    text = " ".join(m.content for m in messages if m.role == "user")
+    if not ids or user_turns(messages) < 2 and len(retrieval.tokenize(text)) < 2:
+        return build_response("clarify", "Could you tell me the role, its seniority, and what you want to measure?", [], False, messages)
+    return build_response("recommend", "Here are assessments that match what you described.", ids, False, messages)
