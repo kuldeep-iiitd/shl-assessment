@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SHL Assessment Recommender</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  #log { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; height: 60vh; overflow-y: auto; }
+  .msg { margin: .5rem 0; padding: .5rem .75rem; border-radius: 6px; white-space: pre-wrap; }
+  .user { background: #e8f0fe; text-align: right; }
+  .assistant { background: #f1f3f4; }
+  form { display: flex; gap: .5rem; margin-top: 1rem; }
+  input { flex: 1; padding: .5rem; }
+  ul { margin: .25rem 0 0 1rem; }
+</style>
+</head>
+<body>
+<h2>SHL Assessment Recommender</h2>
+<div id="log"></div>
+<form id="f">
+  <input id="q" placeholder="Describe the role you're hiring for..." autocomplete="off">
+  <button>Send</button>
+  <button type="button" id="reset">Reset</button>
+</form>
+<script>
+  const messages = [];
+  const log = document.getElementById("log");
+  function add(role, text, recs) {
+    const d = document.createElement("div");
+    d.className = "msg " + role;
+    d.textContent = text;
+    if (recs && recs.length) {
+      const ul = document.createElement("ul");
+      for (const r of recs) {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.href = r.url; a.target = "_blank"; a.textContent = r.name;
+        li.append(a, ` (${r.test_type})`);
+        ul.append(li);
+      }
+      d.append(ul);
+    }
+    log.append(d);
+    log.scrollTop = log.scrollHeight;
+  }
+  document.getElementById("f").onsubmit = async (e) => {
+    e.preventDefault();
+    const q = document.getElementById("q");
+    const text = q.value.trim();
+    if (!text) return;
+    q.value = "";
+    messages.push({ role: "user", content: text });
+    add("user", text);
+    const res = await fetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages }),
+    });
+    const data = await res.json();
+    messages.push({ role: "assistant", content: data.reply });
+    add("assistant", data.reply, data.recommendations);
+    if (data.end_of_conversation) add("assistant", "(conversation ended)");
+  };
+  document.getElementById("reset").onclick = () => { messages.length = 0; log.innerHTML = ""; };
+</script>
+</body>
+</html>
