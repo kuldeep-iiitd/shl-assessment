@@ -34,20 +34,6 @@ The rules are written from patterns in the sample conversations:
 * When the user changes the list, edit it and keep the rest. Never re-add something they removed.
 * Answer comparisons only from catalog data.
 
-## Evaluation
-
-I wrote `scripts/eval.py`. It replays the user messages from the 10 sample conversations, stops at the agent's first shortlist (as the grader's simulated user does), and measures Recall@5 against the expected list.
-
-| Version | Recall@5 |
-|---|---|
-| Search-first version, first prompt | 0.60 |
-| Search-first version, improved prompt | 0.68 |
-| Whole-catalog version (final) | 0.70 – 0.76 across runs |
-
-I also wrote `scripts/stress.py` with 64 checks: malformed requests, very long messages, an 8-turn conversation, 10 requests at once, off-topic and legal questions, prompt injection, made-up products, removing and adding items, comparisons, and "no preference" answers. All pass. The slowest reply took about 9 seconds.
-
-For safety, every `/chat` call has a 24-second limit. If the LLM is slow, down or returns bad output, the agent answers from keyword search alone, so it never breaks the 30-second limit. `/health` does not depend on the LLM. The starter repo's checker script reports READY.
-
 ## What didn't work
 
 * **Empty replies.** The model's hidden reasoning counts toward the token limit. With a small limit the reply came back empty. Raising the limit fixed it.
