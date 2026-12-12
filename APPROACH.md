@@ -1,75 +1,60 @@
 # Approach
 
-## Problem framing
+## What it does
 
-Scoring rewards the top five items of the final shortlist, and the simulated user stops once it gets one. Goals: a good shortlist by turn 1–3 with the most certain items first, grounding enforced in code, and a reply inside 30 s whatever the LLM does.
+A recruiter describes a role in plain words. The agent asks a question if the request is too vague, then returns a shortlist of up to 10 SHL assessments from the catalog. The user can change the list ("add Docker", "drop OPQ") or ask how two tests differ. The agent politely refuses anything off-topic, such as hiring advice, legal questions or attempts to change its instructions.
 
-## Architecture
+## Design
 
-Plain Python on FastAPI, no agent framework: the flow is short and fixed, and every step is inspectable.
+The service is a small FastAPI app with `GET /health` and `POST /chat`. Each `/chat` call does four things:
 
-```
-POST /chat -> guard (regex injection check, empty or odd history) -> engine -> build_response -> JSON
-```
+1. **Quick checks.** If the last message is an obvious prompt-injection attempt, the agent refuses without calling the LLM.
+2. **One LLM call.** The model (`claude-haiku-5.5`) gets the rules, the whole catalog and the conversation. It returns a small JSON object: what to do (clarify, recommend, compare or refuse), the reply text and a list of catalog IDs.
+3. **Build the answer in code.** The code turns the IDs into names, URLs and test types using the catalog file. Unknown IDs are dropped, so the agent can never return a URL that isn't in the catalog.
+4. **Return the exact response format** from the contract.
 
-* **Guard.** Obvious injection phrasing is refused without an LLM call. Subtler injections are handled by the prompt rules.
-* **Engine.** The LLM returns JSON: `{intent: clarify|recommend|compare|refuse, reply, ids, end_of_conversation}`, using catalog `entity_id`s only.
-* **build_response (code).** It maps ids to catalog name, URL and test type (letters from `keys`), drops unknown ids and caps at 10. It returns `[]` when clarifying or refusing, keeps (never invents) a shortlist on comparisons, and forces a shortlist from the 3rd user message on. The brief caps a conversation at 8 turns counting both sides, so only 4 user messages; I design for that stricter reading. Hallucinated URLs are impossible by construction.
-* **Statelessness.** Each reply ends with a "Shortlist:" block that includes catalog URLs. The next turn parses them back into ids, so refinements edit the list instead of restarting.
+The API keeps no state. To remember the current shortlist, each reply ends with the shortlist and its catalog links. On the next turn the code reads those links back, so "add X" edits the list instead of starting over.
 
-### Engine 1 (default): whole-catalog context
+I used plain Python with no agent framework, because the flow is short and easy to follow this way.
 
-The 377 items fit in about 22K tokens, one compact line each (`id | name | type codes | job levels | duration | 180-char description`). One Haiku call sees the whole catalog, the conversation and the current shortlist with full details. For comparison questions, the full records of the items the question names (found by BM25) are added too, so answers come from catalog data. The catalog is a stable system prompt, so about 90% of input tokens are served from the prompt cache. A 10-case eval run cost under $0.02.
+## Retrieval
 
-### Engine 2: hybrid retrieval + rerank
+The catalog has 377 items. Written as one short line each (ID, name, test types, job levels, duration, start of the description), the whole catalog fits in about 22,000 tokens. So I put all of it in the prompt instead of searching first. The endpoint caches this part, which keeps calls cheap.
 
-1. An "understand" call returns the intent and 3–8 search queries, one per thing to assess.
-2. BM25 and Chroma vector search (text-embedding-3-small, embedded `PersistentClient`, telemetry off) run for every query. Reciprocal rank fusion merges the lists into 40 candidates, plus the current shortlist and a few staples (OPQ32r, Verify G+, Graduate Scenarios).
-3. A rank call sees only those candidates and returns the same JSON as engine 1.
+For comparison questions ("difference between OPQ and GSA?"), the code also finds the named items with a keyword search (BM25) and adds their full catalog records. This way the answer comes from catalog data, not the model's memory.
 
-The 5 MB index is committed and rebuilt by `scripts/build_index.py`.
+I also built a second version that searches first: keyword search plus vector search (Chroma with `text-embedding-3-small`), merged into the top 40 candidates, which a second LLM call then ranks. It is still in the repo, with its index and `scripts/build_index.py`. I kept the whole-catalog version as the default because it scored a little better, needs one LLM call instead of two, and can't miss an item at the search step.
 
-### Prompt design
+## Prompt
 
-The shared rules generalise patterns from the sample conversations:
+The rules are written from patterns in the sample conversations:
 
-* **Scope.** Politely refuse hiring advice, legal questions, salaries and instruction changes.
-* **Clarify vs recommend.** Clarify only when the request is too vague, or when one missing detail would change the picks (call accent, test language, priorities in a long JD). Ask at most two questions, and if the user has no preference, use sensible defaults.
-* **Composition.** A matching knowledge test for each named skill, at the right level. OPQ32r as the default personality measure, Verify Interactive G+ for cognitive ability. The most certain five items come first.
-* **Refinement and comparison.** Edit the list without re-adding removed items, and compare using catalog fields only.
+* Ask a question only when the request is too vague, or when one missing detail would change the picks (for example the call accent for a call-centre role). Ask at most two questions, and always give a shortlist by the 3rd user message. If the user has no preference, use sensible defaults.
+* Give one matching knowledge test for each skill the user names. Add OPQ32r for personality and Verify G+ for cognitive ability where they fit. Put the five most certain items first, because only the top five are scored.
+* When the user changes the list, edit it and keep the rest. Never re-add something they removed.
+* Answer comparisons only from catalog data.
 
 ## Evaluation
 
-`scripts/eval.py` replays the scripted user turns of C1–C10, stops at the agent's first shortlist (as the simulated user does), and scores Recall@5 against the case's final list.
+I wrote `scripts/eval.py`. It replays the user messages from the 10 sample conversations, stops at the agent's first shortlist (as the grader's simulated user does), and measures Recall@5 against the expected list.
 
-| Version | Mean Recall@5 (first shortlist) |
+| Version | Recall@5 |
 |---|---|
-| Hybrid, first prompt | 0.60 |
-| Hybrid, tuned prompt | 0.68 |
-| Whole-catalog, tuned prompt | 0.70 – 0.76 (several runs) |
+| Search-first version, first prompt | 0.60 |
+| Search-first version, improved prompt | 0.68 |
+| Whole-catalog version (final) | 0.70 – 0.76 across runs |
 
-With 10 cases the gap is partly noise. I shipped whole-catalog because it scored as well or better, needs one call instead of two (4–7 s against 5–9 s), and cannot lose an item at retrieval. Hybrid stays as the alternative for a much larger catalog.
+I also wrote `scripts/stress.py` with 64 checks: malformed requests, very long messages, an 8-turn conversation, 10 requests at once, off-topic and legal questions, prompt injection, made-up products, removing and adding items, comparisons, and "no preference" answers. All pass. The slowest reply took about 9 seconds.
 
-Remaining misses are items the user only asks for later (AWS and Docker in C9), and turn-1 recommendations where the reference agent asked first (accent in C3, Spanish in C7).
+For safety, every `/chat` call has a 24-second limit. If the LLM is slow, down or returns bad output, the agent answers from keyword search alone, so it never breaks the 30-second limit. `/health` does not depend on the LLM. The starter repo's checker script reports READY.
 
-## Robustness
+## What didn't work
 
-`scripts/stress.py` runs 64 checks over HTTP, all passing:
-
-* **Contract.** Malformed bodies get 422, and valid edge cases get the exact schema.
-* **Latency.** An 8-turn conversation, a 13K-character JD, a 1 MB message and 10 parallel requests. The worst reply took 8.6 s.
-* **Behaviour.** Off-topic, legal and salary questions, injections, fake products, missing skills, non-English input, "no preference" answers, removals, additions, grounded comparisons and confirmations.
-
-Every `/chat` call has a 24 s hard deadline, and each LLM call its own timeout. On a timeout, an LLM error or bad JSON, the agent answers from BM25 alone. A hanging, unreachable or erroring endpoint and malformed LLM output all gave valid replies in under 21 s. `/health` needs no LLM and is up in under a second.
-
-## What didn't work or surprised me
-
-* **Hidden reasoning tokens.** `claude-haiku-5.5` reasoning counts against `max_tokens`. At 400 tokens the visible reply was empty. Raising the limit fixed it.
-* **Placement.** The model put OPQ32r and Verify G+ at positions 6–7, outside the scored top 5. An explicit ordering rule fixed it.
-* **Clarify vs recommend.** The model prefers recommending immediately. Prompting for one decisive question helped only partly, and this is the main remaining gap.
-* **Always-on reference items.** Adding full records of BM25 matches to every turn dropped Recall@5 to 0.64, because they pulled the shortlist off target. They are now added only for comparison questions (0.71).
-* **Lenient parsing.** I first returned 200 for malformed requests. The validator recommends 4xx, so request shape is now validated strictly.
+* **Empty replies.** The model's hidden reasoning counts toward the token limit. With a small limit the reply came back empty. Raising the limit fixed it.
+* **Key tests in the wrong place.** The model put OPQ32r and Verify G+ at positions 6–7, where they aren't scored. A rule to put the most certain items first fixed it.
+* **Extra context hurt.** Adding full catalog records on every turn dropped Recall@5 to 0.64, so now they are only added for comparison questions.
+* **Still weak:** the agent sometimes recommends on the first turn when a question first would have been better (for example, asking the call accent before picking a spoken English test).
 
 ## AI tools used
 
-I built this with **Claude Code** (Anthropic's coding agent) as a pair programmer. It wrote the service, engines, retrieval, eval and stress scripts, ran the evals and validator, and drafted this document under my direction. I chose the two-engine comparison, reviewed the results, and picked the engine to ship. At runtime the service uses only `claude-haiku-5.5` and `text-embedding-3-small` through the provided endpoint.
+I used **Claude Code** (an AI coding assistant) to write most of the code, the eval and stress scripts, and a first draft of this document, under my direction. I chose the approach, compared the two versions, reviewed the results and picked the final one. At runtime the service only uses `claude-haiku-5.5` and `text-embedding-3-small` through the provided endpoint.
