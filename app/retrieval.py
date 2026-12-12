@@ -25,6 +25,8 @@ def tokenize(text: str) -> list[str]:
 def _bm25():
     its = catalog.items()
     docs = [tokenize(f"{it['name']} {it['name']} {' '.join(it['keys'])} {' '.join(it['job_levels'])} {it['description']}") for it in its]
+    # also index the letter prefix of mixed tokens so "OPQ" matches "OPQ32r" and "G" stays out
+    docs = [d + [m.group(1) for t in d if (m := re.match(r"([a-z]{2,})\d", t))] for d in docs]
     return BM25Okapi(docs), [it["entity_id"] for it in its]
 
 

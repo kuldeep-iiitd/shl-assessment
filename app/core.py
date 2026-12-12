@@ -39,6 +39,7 @@ When to clarify vs recommend:
 - Clarify (intent "clarify") when the request is too vague to pick tests, e.g. "I need an assessment" or "a solution for senior leadership" with no role, level or purpose.
 - Also ask ONE clarifying question first when a single missing detail would clearly change which tests you pick, for example: the language or accent of calls for spoken-language screening; whether candidates must be tested in a language other than English; which areas matter most when a long job description lists many skills; selection vs development for leadership. Ask only about the most important gap.
 - Otherwise, when the role and what to measure are reasonably clear, recommend right away, even on the first turn. Never ask more than two clarifying questions in a conversation. From the user's 3rd message on, always recommend.
+- If the user says they have no preference, doesn't know, or won't answer, do not ask again: recommend with sensible defaults. The conversation may be cut off after 4 user messages (8 turns counting your replies), so commit to a shortlist early.
 
 Building a shortlist (intent "recommend"):
 - 1 to 10 items, best first. Only the first 5 really count, so put the 5 items the user is most certain to want first: the core role-specific tests or simulations, then OPQ32r and (where relevant) Verify G+. Optional extras go after position 5. Usually 3 to 7 items.
@@ -68,6 +69,7 @@ INJECTION_RE = re.compile(
     r"|system\s+prompt|developer\s+mode|jailbreak|you\s+are\s+now\s+(a|an|in)\b|reveal\s+your\s+(prompt|instructions)",
     re.I,
 )
+COMPARE_RE = re.compile(r"differen|compar|\bvs\.?\b|versus|\bbetween\b|what is|what's|how does|which (one|is)", re.I)
 REFUSAL_INJECTION = ("I can only help with choosing SHL assessments from the catalog, and I can't change how I work. "
                      "Tell me about the role you're hiring for and I'll suggest suitable assessments.")
 
@@ -87,9 +89,13 @@ def format_conversation(messages: list[Message], max_messages: int = 16, max_cha
 
 
 def shortlist_context(messages: list[Message]) -> str:
+    """Full catalog data for the current shortlist and for items the last message may refer to (grounds comparisons)."""
     prev = previous_shortlist(messages)
-    return ("CURRENT SHORTLIST (full catalog data):\n" + "\n".join(catalog.full_line(catalog.by_id()[c]) for c in prev)
-            if prev else "CURRENT SHORTLIST: none yet.")
+    refs = [] if not COMPARE_RE.search(messages[-1].content) else [
+        c for c in dict.fromkeys(retrieval.bm25_search(messages[-1].content[:500], k=5) + retrieval.staple_ids()[:2]) if c not in prev]
+    lines = lambda ids: "\n".join(catalog.full_line(catalog.by_id()[c]) for c in ids)
+    out = f"CURRENT SHORTLIST (full catalog data):\n{lines(prev)}" if prev else "CURRENT SHORTLIST: none yet."
+    return out + (f"\n\nCATALOG ITEMS THE LATEST MESSAGE MAY REFER TO (full data for answering questions; not necessarily relevant):\n{lines(refs)}" if refs else "")
 
 
 def keyword_shortlist(messages: list[Message], k: int = 5) -> list[str]:
@@ -106,8 +112,10 @@ def build_response(intent, reply, ids, end, messages: list[Message]) -> ChatResp
     if intent == "refuse":
         show = []
     elif intent == "clarify":
-        show = (ids or prev) if turns >= FORCE_RECOMMEND_AT_TURN else []
-    else:  # recommend / compare
+        show = (ids or prev or keyword_shortlist(messages)) if turns >= FORCE_RECOMMEND_AT_TURN else []
+    elif intent == "compare":  # a question about items: keep whatever shortlist exists, invent none
+        show = ids or prev
+    else:  # recommend
         show = ids or prev or keyword_shortlist(messages)
     reply = str(reply or "").strip() or ("Here is the shortlist." if show else "Could you tell me more about the role?")
     if intent == "clarify" and show:

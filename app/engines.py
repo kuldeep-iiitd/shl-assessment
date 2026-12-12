@@ -29,7 +29,7 @@ UNDERSTAND_RULES = core.RULES.split("Building a shortlist")[0] + (
 
 
 def _convo(messages: list[Message]) -> str:
-    return f"CONVERSATION (user message {core.user_turns(messages)} of max 8):\n{core.format_conversation(messages)}"
+    return f"CONVERSATION (user message {core.user_turns(messages)}; at most 4 user messages):\n{core.format_conversation(messages)}"
 
 
 def _decide(system: str, messages: list[Message], timeout: float) -> ChatResponse:
