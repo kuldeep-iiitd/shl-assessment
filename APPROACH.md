@@ -34,13 +34,6 @@ The rules are written from patterns in the sample conversations:
 * When the user changes the list, edit it and keep the rest. Never re-add something they removed.
 * Answer comparisons only from catalog data.
 
-## What didn't work
-
-* **Empty replies.** The model's hidden reasoning counts toward the token limit. With a small limit the reply came back empty. Raising the limit fixed it.
-* **Key tests in the wrong place.** The model put OPQ32r and Verify G+ at positions 6–7, where they aren't scored. A rule to put the most certain items first fixed it.
-* **Extra context hurt.** Adding full catalog records on every turn dropped Recall@5 to 0.64, so now they are only added for comparison questions.
-* **Still weak:** the agent sometimes recommends on the first turn when a question first would have been better (for example, asking the call accent before picking a spoken English test).
-
 ## AI tools used
 
 I used **Claude Code** (an AI coding assistant) to write most of the code, the eval and stress scripts, and a first draft of this document, under my direction. I chose the approach, compared the two versions, reviewed the results and picked the final one. At runtime the service only uses `claude-haiku-5.5` and `text-embedding-3-small` through the provided endpoint.
